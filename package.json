@@ -1,0 +1,44 @@
+{
+  "name": "@yeyitech/botmux-plugin-chat-follower",
+  "version": "0.1.0",
+  "description": "Botmux plugin: automatically invite a configured Feishu/Lark bot into newly joined internal groups using the owner's lark-cli user session, with baseline seeding, external-chat protection, name/ID filters, dry-run mode, and Dashboard/CLI controls.",
+  "type": "module",
+  "keywords": [
+    "botmux-plugin",
+    "botmux",
+    "feishu",
+    "lark",
+    "automation",
+    "chat-follower"
+  ],
+  "homepage": "https://github.com/yeyitech/botmux-plugin-chat-follower#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yeyitech/botmux-plugin-chat-follower.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yeyitech/botmux-plugin-chat-follower/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "botmux": {
+    "schemaVersion": 1,
+    "id": "chat-follower",
+    "displayName": "Chat Follower",
+    "description": "Automatically invite your Feishu/Lark bot into newly joined internal groups with baseline seeding, external-chat protection, name/ID filters, dry-run mode, and Dashboard/CLI controls.",
+    "service": {
+      "mode": "auto"
+    }
+  }
+}

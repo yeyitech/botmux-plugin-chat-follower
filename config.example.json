@@ -1,0 +1,18 @@
+{
+  "enabled": false,
+  "dryRun": false,
+  "botAppId": "cli_xxxxxxxxxxxxxxxx",
+  "larkCli": "lark-cli",
+  "larkProfile": "",
+  "ownerOpenId": "",
+  "includeExternal": false,
+  "chatModes": ["group", "topic"],
+  "excludeChatIds": [],
+  "excludeNamePatterns": ["[ARK] P1", "Oncall"],
+  "includeNamePatterns": [],
+  "intervalSeconds": 30,
+  "pollPageSize": 50,
+  "pollPages": 2,
+  "maxInvitesPerPoll": 5,
+  "authAlertCooldownSeconds": 43200
+}
