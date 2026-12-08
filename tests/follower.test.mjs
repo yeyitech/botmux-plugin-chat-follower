@@ -280,3 +280,124 @@ test("maybeNotifyAuthFailure respects cooldown window", async (t) => {
   assert.equal(await follower.maybeNotifyAuthFailure("token_expired"), true);
   assert.equal(client.dmCalls.length, 2);
 });
+
+test("multi-bot rules route groups to different bots, cache member lookups, and honor global denylist", async (t) => {
+  const dir = makeTempDir(t);
+  const store = new FollowerStore(join(dir, "state.json"));
+  const client = new FakeLarkClient();
+  let membersLookups = 0;
+  const origListChatBots = client.listChatBots.bind(client);
+  client.listChatBots = async (cid) => {
+    membersLookups += 1;
+    return origListChatBots(cid);
+  };
+
+  const BOT_RD = "cli_rd000000000001";
+  const BOT_OPS = "cli_ops00000000002";
+
+  client.allChats = [
+    { chat_id: "oc_base0001", name: "研发历史老群", chat_mode: "group", external: false },
+  ];
+  const cfg = normalizeConfig({
+    enabled: true,
+    excludeNamePatterns: ["绝密"],
+    excludeChatIds: ["oc_globaldeny1"],
+    rules: [
+      {
+        id: "rd-main",
+        name: "R&D Primary",
+        enabled: true,
+        botAppId: BOT_RD,
+        includeNamePatterns: ["研发"],
+      },
+      {
+        // Second rule targeting the SAME bot -> OR semantics with rd-main!
+        id: "rd-oncall",
+        name: "R&D Oncall",
+        enabled: true,
+        botAppId: BOT_RD,
+        includeNamePatterns: ["排障"],
+      },
+      {
+        id: "ops-main",
+        name: "Ops Bot",
+        enabled: true,
+        botAppId: BOT_OPS,
+        includeNamePatterns: ["运营", "排障"],
+      },
+    ],
+  });
+
+  const follower = new ChatFollower({ store, client, config: cfg, nowFn: () => 5000 });
+  await follower.seedBaseline();
+
+  client.recentPages = [[
+    { chat_id: "oc_base0001", name: "研发历史老群", chat_mode: "group", external: false },
+    { chat_id: "oc_rd_only", name: "后端研发同步", chat_mode: "group", external: false },
+    { chat_id: "oc_ops_only", name: "用户运营群", chat_mode: "group", external: false },
+    { chat_id: "oc_both_01", name: "线上排障应急群", chat_mode: "group", external: false },
+    { chat_id: "oc_secret1", name: "研发绝密群", chat_mode: "group", external: false },
+    { chat_id: "oc_globaldeny1", name: "运营排障群", chat_mode: "group", external: false },
+  ]];
+
+  const res = await follower.pollOnce();
+  assert.equal(res.invitesDone, 4);
+  assert.deepEqual(client.inviteCalls, [
+    { chatId: "oc_rd_only", botAppId: BOT_RD, dryRun: false },
+    { chatId: "oc_ops_only", botAppId: BOT_OPS, dryRun: false },
+    { chatId: "oc_both_01", botAppId: BOT_RD, dryRun: false },
+    { chatId: "oc_both_01", botAppId: BOT_OPS, dryRun: false },
+  ]);
+  // oc_both_01 matched BOTH bots, yet listChatBots must only be called once per chat (3 total)!
+  assert.equal(membersLookups, 3);
+
+  assert.equal((await store.getChatBot("oc_both_01", BOT_RD)).ruleId, "rd-oncall");
+  assert.equal((await store.getChatBot("oc_both_01", BOT_OPS)).ruleId, "ops-main");
+  assert.equal((await store.getChatBot("oc_secret1", BOT_RD)).status, "skipped_filtered");
+  assert.equal((await store.getChatBot("oc_globaldeny1", BOT_OPS)).status, "skipped_filtered");
+
+  const botCounts = await store.botStatusCounts();
+  assert.equal(botCounts[BOT_RD].invited, 2);
+  assert.equal(botCounts[BOT_OPS].invited, 2);
+
+  // Subsequent poll does zero work due to per-bot permanent memory.
+  const res2 = await follower.pollOnce();
+  assert.equal(res2.invitesDone, 0);
+  assert.equal(res2.actions.length, 0);
+});
+
+test("FollowerStore migrates v1 state.json cleanly and keeps historical chats immune", async (t) => {
+  const dir = makeTempDir(t);
+  const statePath = join(dir, "state.json");
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      schemaVersion: 1,
+      meta: { baselineSeeded: true, baselineSeededAt: 100, baselineCount: 1 },
+      seenChats: {
+        oc_hist_v1: { chatId: "oc_hist_v1", status: "baseline", detail: "initial_baseline" },
+        oc_done_v1: { chatId: "oc_done_v1", status: "invited", detail: "auto_followed_owner" },
+      },
+      recentActions: [],
+    }),
+    "utf8"
+  );
+
+  const store = new FollowerStore(statePath);
+  const client = new FakeLarkClient();
+  client.recentPages = [[
+    { chat_id: "oc_hist_v1", name: "Old V1 Base", chat_mode: "group", external: false },
+    { chat_id: "oc_done_v1", name: "Old V1 Invited", chat_mode: "group", external: false },
+    { chat_id: "oc_new_v2", name: "New V2 Group", chat_mode: "group", external: false },
+  ]];
+
+  const cfg = normalizeConfig({
+    enabled: true,
+    rules: [{ id: "r1", botAppId: BOT_ID, enabled: true }],
+  });
+  const follower = new ChatFollower({ store, client, config: cfg, nowFn: () => 6000 });
+  const res = await follower.pollOnce();
+  assert.equal(res.invitesDone, 1);
+  assert.deepEqual(client.inviteCalls, [{ chatId: "oc_new_v2", botAppId: BOT_ID, dryRun: false }]);
+});

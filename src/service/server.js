@@ -12,7 +12,7 @@
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readConfigFile, validateConfig } from "../core/config.js";
+import { readConfigFile, resolveEffectiveRules, validateConfig } from "../core/config.js";
 import { FollowerStore } from "../core/store.js";
 import { LarkAuthError, LarkCliAdapter } from "../core/lark-cli.js";
 import { ChatFollower } from "../core/follower.js";
@@ -138,6 +138,8 @@ export function createFollowerServer({
     if (req.method === "GET" && req.url === "/status") {
       const cfg = await readConfigFile(configPath, { createIfMissing: true });
       const summary = await store.summary();
+      const effectiveRules = resolveEffectiveRules(cfg);
+      const activeBots = [...new Set(effectiveRules.filter((r) => r.enabled && r.botAppId).map((r) => r.botAppId))];
       return sendJson(res, 200, {
         ok: true,
         runtime: { ...runtime },
@@ -145,6 +147,20 @@ export function createFollowerServer({
           enabled: cfg.enabled,
           dryRun: cfg.dryRun,
           botAppId: cfg.botAppId,
+          rulesCount: cfg.rules.length,
+          effectiveRulesCount: effectiveRules.length,
+          activeBots,
+          rules: effectiveRules.map((r) => ({
+            id: r.id,
+            name: r.name,
+            enabled: r.enabled,
+            botAppId: r.botAppId,
+            includeExternal: r.includeExternal,
+            chatModes: r.chatModes,
+            excludeChatIdsCount: r.excludeChatIds.length,
+            excludeNamePatterns: r.excludeNamePatterns,
+            includeNamePatterns: r.includeNamePatterns,
+          })),
           larkCli: cfg.larkCli,
           larkProfile: cfg.larkProfile,
           includeExternal: cfg.includeExternal,

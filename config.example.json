@@ -1,15 +1,39 @@
 {
   "enabled": false,
-  "dryRun": false,
-  "botAppId": "cli_xxxxxxxxxxxxxxxx",
+  "dryRun": true,
+  "botAppId": "",
   "larkCli": "lark-cli",
   "larkProfile": "",
   "ownerOpenId": "",
   "includeExternal": false,
   "chatModes": ["group", "topic"],
   "excludeChatIds": [],
-  "excludeNamePatterns": ["[ARK] P1", "Oncall"],
+  "excludeNamePatterns": ["外部", "客户", "HR"],
   "includeNamePatterns": [],
+  "rules": [
+    {
+      "id": "rd-ops",
+      "name": "R&D Ops Bot",
+      "enabled": true,
+      "botAppId": "cli_a1b2c3d4e5f60001",
+      "includeExternal": false,
+      "chatModes": ["group", "topic"],
+      "excludeChatIds": [],
+      "excludeNamePatterns": [],
+      "includeNamePatterns": ["研发", "排障", "Oncall"]
+    },
+    {
+      "id": "product-assistant",
+      "name": "Product Assistant Bot",
+      "enabled": true,
+      "botAppId": "cli_a1b2c3d4e5f60002",
+      "includeExternal": false,
+      "chatModes": ["group", "topic"],
+      "excludeChatIds": [],
+      "excludeNamePatterns": ["面试"],
+      "includeNamePatterns": ["产品", "运营"]
+    }
+  ],
   "intervalSeconds": 30,
   "pollPageSize": 50,
   "pollPages": 2,

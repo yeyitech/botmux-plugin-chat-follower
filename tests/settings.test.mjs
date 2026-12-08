@@ -83,3 +83,36 @@ test("saveSettings rejects invalid IDs and auto-disables when enabled without va
   assert.equal(res2.bot_app_id, "cli_valid00001");
   assert.ok(res2.rejected.some((r) => r.includes("invalid bot_app_id")));
 });
+
+test("saveSettings persists and validates multi-bot rules", () => {
+  const api = makeFakeApi({});
+  const saved = saveSettings(api, {
+    enabled: true,
+    dry_run: true,
+    rules: [
+      {
+        id: "rd-ops",
+        name: "R&D Bot",
+        enabled: true,
+        bot_app_id: "cli_rd000000000001",
+        include_name_patterns: "研发\n排障\n",
+        exclude_chat_ids: "oc_skip00001\nbad_chat",
+      },
+      {
+        id: "broken-rule",
+        name: "Broken",
+        enabled: true,
+        bot_app_id: "not_a_cli_id",
+      },
+    ],
+  });
+
+  // Still enabled because rule rd-ops is valid and enabled; invalid fields reported in rejected.
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.rules.length, 2);
+  assert.equal(saved.rules[0].bot_app_id, "cli_rd000000000001");
+  assert.equal(saved.rules[0].exclude_chat_ids, "oc_skip00001");
+  assert.equal(saved.rules[1].enabled, false);
+  assert.ok(saved.rejected.some((r) => r.includes("invalid chat_id")));
+  assert.ok(saved.rejected.some((r) => r.includes("invalid bot_app_id")));
+});

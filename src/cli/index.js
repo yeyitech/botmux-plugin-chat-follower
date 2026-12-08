@@ -1,12 +1,15 @@
 /**
- * Operational CLI subcommands for Botmux Chat Follower plugin.
+ * Operational CLI subcommands for Botmux Chat Follower plugin (v0.2.0).
  */
 import { join } from "node:path";
 import {
   APP_ID_RE,
   CHAT_ID_RE,
   OPEN_ID_RE,
+  RULE_ID_RE,
   normalizeConfig,
+  normalizeRule,
+  resolveEffectiveRules,
   validateConfig,
 } from "../core/config.js";
 import { FollowerStore } from "../core/store.js";
@@ -46,6 +49,14 @@ function parseFlags(args) {
   return { positional, flags };
 }
 
+function splitCsv(raw) {
+  if (raw === undefined || raw === true) return [];
+  return String(raw)
+    .split(/[,\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function createFollower(ctx, cfg) {
   const { statePath } = pluginPaths(ctx);
   const store = new FollowerStore(statePath);
@@ -58,17 +69,22 @@ function createFollower(ctx, cfg) {
 
 export default {
   "chat-follower:status": {
-    description: "查看自动跟随配置、基线状态与历史动作计数",
+    description: "查看自动跟随配置、多 Bot 规则、基线状态与历史动作计数",
     async handler(ctx) {
       const cfg = getConfig(ctx);
       const { store } = createFollower(ctx, cfg);
       const summary = await store.summary();
+      const effectiveRules = resolveEffectiveRules(cfg);
+      const activeBots = [...new Set(effectiveRules.filter((r) => r.enabled && r.botAppId).map((r) => r.botAppId))];
       return JSON.stringify(
         {
           config: {
             enabled: cfg.enabled,
             dryRun: cfg.dryRun,
             botAppId: cfg.botAppId || "(unset)",
+            rulesCount: cfg.rules.length,
+            effectiveRulesCount: effectiveRules.length,
+            activeBots,
             larkCli: cfg.larkCli,
             larkProfile: cfg.larkProfile || "(default)",
             includeExternal: cfg.includeExternal,
@@ -127,7 +143,91 @@ export default {
         return `配置校验失败：${errors.join("；")}`;
       }
       ctx.api.config.replace(normalized);
-      return `已更新配置：enabled=${normalized.enabled}, dryRun=${normalized.dryRun}, botAppId=${normalized.botAppId || "(unset)"}, interval=${normalized.intervalSeconds}s`;
+      const effective = resolveEffectiveRules(normalized);
+      return `已更新配置：enabled=${normalized.enabled}, dryRun=${normalized.dryRun}, botAppId=${normalized.botAppId || "(unset)"}, rules=${effective.length}, interval=${normalized.intervalSeconds}s`;
+    },
+  },
+
+  "chat-follower:rules": {
+    description: "列出当前生效的多 Bot 路由规则（含单 Bot 兜底状态）",
+    async handler(ctx) {
+      const cfg = getConfig(ctx);
+      const effective = resolveEffectiveRules(cfg);
+      return JSON.stringify(
+        {
+          mode: cfg.rules.length > 0 ? "multi-rule" : (cfg.botAppId ? "legacy-single-bot" : "unconfigured"),
+          rules: effective,
+        },
+        null,
+        2
+      );
+    },
+  },
+
+  "chat-follower:rule-add": {
+    description:
+      "新增或更新一条 Bot 路由规则：chat-follower:rule-add --id <id> --bot <cli_xxx> [--name <名称>] [--include \"关键词1,关键词2\"] [--exclude \"排除1,排除2\"] [--exclude-chat \"oc_...\"] [--modes \"group,topic\"] [--include-external|--internal-only] [--enable|--disable]",
+    async handler(ctx, args) {
+      const { flags } = parseFlags(args);
+      const id = String(flags.id || "").trim();
+      if (!RULE_ID_RE.test(id)) {
+        return "无效或缺失 --id（仅支持字母、数字、.、_、-，最多 64 字符）";
+      }
+      const current = getConfig(ctx);
+      const existing = current.rules.find((r) => r.id === id);
+      const botAppId = String(flags.bot || existing?.botAppId || "").trim();
+      if (!APP_ID_RE.test(botAppId)) {
+        return `无效或缺失 --bot（需为 cli_...）：${botAppId || "(empty)"}`;
+      }
+
+      const nextRule = normalizeRule({
+        ...(existing || {}),
+        id,
+        name: flags.name ? String(flags.name) : (existing?.name || id),
+        botAppId,
+        enabled: flags.disable ? false : (flags.enable ? true : (existing?.enabled ?? true)),
+        includeExternal: flags["include-external"]
+          ? true
+          : (flags["internal-only"] ? false : Boolean(existing?.includeExternal)),
+        chatModes: flags.modes !== undefined ? splitCsv(flags.modes) : (existing?.chatModes || ["group", "topic"]),
+        includeNamePatterns:
+          flags.include !== undefined ? splitCsv(flags.include) : (existing?.includeNamePatterns || []),
+        excludeNamePatterns:
+          flags.exclude !== undefined ? splitCsv(flags.exclude) : (existing?.excludeNamePatterns || []),
+        excludeChatIds:
+          flags["exclude-chat"] !== undefined ? splitCsv(flags["exclude-chat"]) : (existing?.excludeChatIds || []),
+      });
+
+      const others = current.rules.filter((r) => r.id !== id);
+      const nextCfg = normalizeConfig({ ...current, rules: [...others, nextRule] });
+      const errors = validateConfig(nextCfg);
+      if (errors.length) {
+        return `规则校验失败：${errors.join("；")}`;
+      }
+      ctx.api.config.replace(nextCfg);
+      return `已${existing ? "更新" : "新增"}规则 ${nextRule.id} -> ${nextRule.botAppId}（enabled=${nextRule.enabled}, include=${JSON.stringify(nextRule.includeNamePatterns)}，当前共 ${nextCfg.rules.length} 条规则）。`;
+    },
+  },
+
+  "chat-follower:rule-remove": {
+    description: "按规则 ID 删除一条路由规则：chat-follower:rule-remove <id>",
+    async handler(ctx, args) {
+      const { positional } = parseFlags(args);
+      const id = String(positional[0] || "").trim();
+      if (!id) {
+        return "用法：chat-follower:rule-remove <rule_id>";
+      }
+      const current = getConfig(ctx);
+      const remaining = current.rules.filter((r) => r.id !== id);
+      if (remaining.length === current.rules.length) {
+        return `未找到规则：${id}`;
+      }
+      const nextCfg = normalizeConfig({ ...current, rules: remaining });
+      if (validateConfig(nextCfg).length) {
+        nextCfg.enabled = false;
+      }
+      ctx.api.config.replace(nextCfg);
+      return `已删除规则 ${id}（剩余 ${nextCfg.rules.length} 条规则，enabled=${nextCfg.enabled}）。`;
     },
   },
 
@@ -161,7 +261,7 @@ export default {
   },
 
   "chat-follower:exclude": {
-    description: "将群 ID 加入排除名单：chat-follower:exclude <chat_id>",
+    description: "将群 ID 加入全局排除名单：chat-follower:exclude <chat_id>",
     async handler(ctx, args) {
       const { positional } = parseFlags(args);
       const chatId = String(positional[0] || "").trim();
@@ -174,12 +274,12 @@ export default {
         excludeChatIds: [...cfg.excludeChatIds, chatId],
       });
       ctx.api.config.replace(next);
-      return `已排除 ${chatId}（当前共 ${next.excludeChatIds.length} 个排除群）。`;
+      return `已排除 ${chatId}（当前共 ${next.excludeChatIds.length} 个全局排除群）。`;
     },
   },
 
   "chat-follower:unexclude": {
-    description: "从排除名单移除群 ID：chat-follower:unexclude <chat_id>",
+    description: "从全局排除名单移除群 ID：chat-follower:unexclude <chat_id>",
     async handler(ctx, args) {
       const { positional } = parseFlags(args);
       const chatId = String(positional[0] || "").trim();
@@ -192,7 +292,7 @@ export default {
         excludeChatIds: cfg.excludeChatIds.filter((id) => id !== chatId),
       });
       ctx.api.config.replace(next);
-      return `已移除排除 ${chatId}（当前共 ${next.excludeChatIds.length} 个排除群）。`;
+      return `已移除排除 ${chatId}（当前共 ${next.excludeChatIds.length} 个全局排除群）。`;
     },
   },
 };

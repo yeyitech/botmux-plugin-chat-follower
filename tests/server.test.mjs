@@ -31,6 +31,9 @@ test("build output contains Botmux installable package layout and CLI manifest",
   assert.deepEqual(names, [
     "chat-follower:status",
     "chat-follower:configure",
+    "chat-follower:rules",
+    "chat-follower:rule-add",
+    "chat-follower:rule-remove",
     "chat-follower:seed",
     "chat-follower:poll",
     "chat-follower:exclude",
@@ -127,7 +130,10 @@ test("HTTP host service serves /health, /status, /poll with Bearer guard and liv
 
   const s2 = await fetch(`${base}/status`, { headers: authHeaders }).then((r) => r.json());
   assert.equal(s2.config.enabled, true);
+  assert.equal(s2.config.effectiveRulesCount, 1);
+  assert.deepEqual(s2.config.activeBots, ["cli_a1b2c3d4e5f60001"]);
   assert.equal(s2.store.baselineSeeded, true);
   assert.equal(s2.store.counts.baseline, 1);
   assert.equal(s2.store.counts.invited, 1);
+  assert.equal(s2.store.botCounts["cli_a1b2c3d4e5f60001"].invited, 1);
 });

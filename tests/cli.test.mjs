@@ -98,4 +98,30 @@ test("CLI configure, exclude/unexclude, seed, poll, and status work end-to-end",
   assert.equal(status.store.counts.baseline, 1);
   assert.equal(status.store.counts.skipped_filtered, 1);
   assert.equal(status.store.counts.invited, 1);
+
+  // Rule management CLI commands: rule-add, rules, rule-remove
+  const add1 = await cliCommands["chat-follower:rule-add"].handler(ctx, [
+    "--id", "rd-ops",
+    "--name", "R&D Ops",
+    "--bot", "cli_rd000000000001",
+    "--include", "研发,排障",
+    "--exclude", "HR",
+  ]);
+  assert.match(add1, /已新增规则 rd-ops/);
+
+  const add2 = await cliCommands["chat-follower:rule-add"].handler(ctx, [
+    "--id", "ops-bot",
+    "--bot", "cli_ops00000000002",
+    "--include", "运营",
+  ]);
+  assert.match(add2, /共 2 条规则/);
+
+  const rulesJson = JSON.parse(await cliCommands["chat-follower:rules"].handler(ctx, []));
+  assert.equal(rulesJson.mode, "multi-rule");
+  assert.equal(rulesJson.rules.length, 2);
+
+  const rem = await cliCommands["chat-follower:rule-remove"].handler(ctx, ["ops-bot"]);
+  assert.match(rem, /已删除规则 ops-bot/);
+  const rulesAfter = JSON.parse(await cliCommands["chat-follower:rules"].handler(ctx, []));
+  assert.equal(rulesAfter.rules.length, 1);
 });

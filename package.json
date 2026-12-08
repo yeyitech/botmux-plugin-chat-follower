@@ -1,7 +1,7 @@
 {
   "name": "@yeyitech/botmux-plugin-chat-follower",
-  "version": "0.1.0",
-  "description": "Botmux plugin: automatically invite a configured Feishu/Lark bot into newly joined internal groups using the owner's lark-cli user session, with baseline seeding, external-chat protection, name/ID filters, dry-run mode, and Dashboard/CLI controls.",
+  "version": "0.2.0",
+  "description": "Botmux plugin: automatically invite one or more Feishu/Lark bots into newly joined internal groups using the owner's lark-cli user session, with multi-bot routing rules, baseline seeding, external-chat protection, name/ID filters, dry-run mode, and Dashboard/CLI controls.",
   "type": "module",
   "keywords": [
     "botmux-plugin",
