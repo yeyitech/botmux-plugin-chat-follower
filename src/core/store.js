@@ -20,6 +20,8 @@ const STATUS_PRIORITY = {
   invited: 90,
   pending_approval: 80,
   already_in: 70,
+  retryable_invite_failed: 55,
+  retryable_members_error: 52,
   skipped_invalid_bot: 50,
   skipped_invite_failed: 45,
   skipped_members_error: 40,
@@ -27,6 +29,11 @@ const STATUS_PRIORITY = {
   skipped_unsupported: 25,
   skipped_filtered: 20,
 };
+
+const RETRYABLE_STATUSES = new Set([
+  "retryable_invite_failed",
+  "retryable_members_error",
+]);
 
 function emptyState() {
   return {
@@ -37,6 +44,7 @@ function emptyState() {
       baselineCount: 0,
       lastAuthAlertTs: 0,
       lastPollAt: 0,
+      pollCursor: "",
     },
     seenChats: {},
     recentActions: [],
@@ -128,12 +136,52 @@ export class FollowerStore {
     return state.seenChats[chatId]?.status === "baseline";
   }
 
-  async hasChatBot(chatId, botAppId) {
+  async hasChatBot(chatId, botAppId, { now = null } = {}) {
     const state = await this.load();
     const entry = state.seenChats[chatId];
     if (!entry) return false;
     if (entry.status === "baseline" || entry.legacyHandled) return true;
-    return Boolean(entry.bots && Object.prototype.hasOwnProperty.call(entry.bots, botAppId));
+    if (!entry.bots || !Object.prototype.hasOwnProperty.call(entry.bots, botAppId)) {
+      return false;
+    }
+    const botEntry = entry.bots[botAppId];
+    if (botEntry && RETRYABLE_STATUSES.has(botEntry.status)) {
+      const nextRetryAt = Number(botEntry.nextRetryAt || 0);
+      if (now !== null && now >= nextRetryAt) {
+        return false;
+      }
+      return true;
+    }
+    return true;
+  }
+
+  async clearChatBot(chatId, botAppId = "") {
+    const state = await this.load();
+    const entry = state.seenChats[chatId];
+    if (!entry) {
+      return { cleared: false, reason: "chat_not_found" };
+    }
+    if (entry.status === "baseline") {
+      return { cleared: false, reason: "baseline_protected" };
+    }
+    if (botAppId) {
+      if (!entry.bots || !Object.prototype.hasOwnProperty.call(entry.bots, botAppId)) {
+        return { cleared: false, reason: "bot_record_not_found" };
+      }
+      delete entry.bots[botAppId];
+      entry.legacyHandled = false;
+      if (Object.keys(entry.bots).length === 0) {
+        delete state.seenChats[chatId];
+      } else {
+        entry.status = summarizeChatStatus(entry);
+        entry.updatedAt = Date.now() / 1000;
+      }
+      await this.save();
+      return { cleared: true, chatId, botAppId };
+    }
+    delete state.seenChats[chatId];
+    await this.save();
+    return { cleared: true, chatId, botAppId: "*" };
   }
 
   async getChat(chatId) {
@@ -183,18 +231,27 @@ export class FollowerStore {
     external = false,
     status,
     detail = "",
+    attempts = 0,
+    nextRetryAt = 0,
     now = Date.now() / 1000,
   }) {
     const state = await this.load();
     const existing = state.seenChats[chatId];
     const bots = { ...(existing?.bots || {}) };
-    bots[botAppId] = {
+    const botRecord = {
       botAppId: String(botAppId || "").slice(0, 80),
       ruleId: String(ruleId || "").slice(0, 80),
       status: String(status || "").slice(0, 40),
       detail: String(detail || "").slice(0, 300),
       updatedAt: now,
     };
+    if (attempts > 0) {
+      botRecord.attempts = attempts;
+    }
+    if (nextRetryAt > 0) {
+      botRecord.nextRetryAt = nextRetryAt;
+    }
+    bots[botAppId] = botRecord;
     const next = {
       chatId,
       name: String(name || existing?.name || "").slice(0, 200),

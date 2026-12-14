@@ -1,7 +1,10 @@
 /**
- * Operational CLI subcommands for Botmux Chat Follower plugin (v0.2.0).
+ * Operational CLI subcommands for Botmux Chat Follower plugin (v0.2.1).
+ *
+ * Conforms to the Botmux host CLI plugin contract:
+ * each exported entry implements `async run(ctx, api)` and reads argv from `ctx.args`.
  */
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   APP_ID_RE,
   CHAT_ID_RE,
@@ -16,16 +19,36 @@ import { FollowerStore } from "../core/store.js";
 import { LarkCliAdapter } from "../core/lark-cli.js";
 import { ChatFollower } from "../core/follower.js";
 
-function pluginPaths(ctx) {
-  const home = ctx?.pluginHome || process.env.BOTMUX_PLUGIN_HOME || ".";
+export function resolvePluginHome(ctx, api = null) {
+  if (ctx?.pluginHome) return String(ctx.pluginHome);
+  if (process.env.BOTMUX_PLUGIN_HOME) return String(process.env.BOTMUX_PLUGIN_HOME);
+  const settingsPath = ctx?.api?.settingsPath || api?.settingsPath;
+  if (settingsPath) return dirname(String(settingsPath));
+  if (ctx?.pluginDir) {
+    const dir = String(ctx.pluginDir);
+    return basename(dir) === "dist" ? dirname(dir) : dir;
+  }
+  return ".";
+}
+
+function pluginPaths(ctx, api) {
+  const home = resolvePluginHome(ctx, api);
   return {
     home,
     statePath: join(home, "state.json"),
   };
 }
 
-function getConfig(ctx) {
-  return normalizeConfig(ctx.api.config.get() || {});
+function resolveApi(ctx, api) {
+  return ctx?.api || api;
+}
+
+function getArgs(ctx) {
+  return Array.isArray(ctx?.args) ? ctx.args : [];
+}
+
+function getConfig(ctx, api) {
+  return normalizeConfig(resolveApi(ctx, api).config.get() || {});
 }
 
 function parseFlags(args) {
@@ -34,6 +57,11 @@ function parseFlags(args) {
   for (let i = 0; i < args.length; i += 1) {
     const token = String(args[i]);
     if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      if (eq > 2) {
+        flags[token.slice(2, eq)] = token.slice(eq + 1);
+        continue;
+      }
       const key = token.slice(2);
       const next = args[i + 1];
       if (next !== undefined && !String(next).startsWith("--")) {
@@ -57,10 +85,10 @@ function splitCsv(raw) {
     .filter(Boolean);
 }
 
-function createFollower(ctx, cfg) {
-  const { statePath } = pluginPaths(ctx);
+function createFollower(ctx, api, cfg) {
+  const { statePath } = pluginPaths(ctx, api);
   const store = new FollowerStore(statePath);
-  const client = ctx.client || new LarkCliAdapter({ larkCli: cfg.larkCli, profile: cfg.larkProfile });
+  const client = ctx?.client || new LarkCliAdapter({ larkCli: cfg.larkCli, profile: cfg.larkProfile });
   return {
     store,
     follower: new ChatFollower({ store, client, config: cfg }),
@@ -70,9 +98,9 @@ function createFollower(ctx, cfg) {
 export default {
   "chat-follower:status": {
     description: "查看自动跟随配置、多 Bot 规则、基线状态与历史动作计数",
-    async handler(ctx) {
-      const cfg = getConfig(ctx);
-      const { store } = createFollower(ctx, cfg);
+    async run(ctx, api) {
+      const cfg = getConfig(ctx, api);
+      const { store } = createFollower(ctx, api, cfg);
       const summary = await store.summary();
       const effectiveRules = resolveEffectiveRules(cfg);
       const activeBots = [...new Set(effectiveRules.filter((r) => r.enabled && r.botAppId).map((r) => r.botAppId))];
@@ -106,9 +134,10 @@ export default {
   "chat-follower:configure": {
     description:
       "配置自动跟随参数：chat-follower:configure [--bot cli_xxx] [--enable|--disable] [--dry-run|--live] [--lark-cli path] [--profile name] [--owner ou_xxx] [--interval 30] [--max-invites 5]",
-    async handler(ctx, args) {
-      const { flags } = parseFlags(args);
-      const current = getConfig(ctx);
+    async run(ctx, api) {
+      const { flags } = parseFlags(getArgs(ctx));
+      const hostApi = resolveApi(ctx, api);
+      const current = getConfig(ctx, api);
       const patch = { ...current };
 
       if (flags.bot) {
@@ -142,7 +171,7 @@ export default {
       if (errors.length) {
         return `配置校验失败：${errors.join("；")}`;
       }
-      ctx.api.config.replace(normalized);
+      hostApi.config.replace(normalized);
       const effective = resolveEffectiveRules(normalized);
       return `已更新配置：enabled=${normalized.enabled}, dryRun=${normalized.dryRun}, botAppId=${normalized.botAppId || "(unset)"}, rules=${effective.length}, interval=${normalized.intervalSeconds}s`;
     },
@@ -150,8 +179,8 @@ export default {
 
   "chat-follower:rules": {
     description: "列出当前生效的多 Bot 路由规则（含单 Bot 兜底状态）",
-    async handler(ctx) {
-      const cfg = getConfig(ctx);
+    async run(ctx, api) {
+      const cfg = getConfig(ctx, api);
       const effective = resolveEffectiveRules(cfg);
       return JSON.stringify(
         {
@@ -167,13 +196,14 @@ export default {
   "chat-follower:rule-add": {
     description:
       "新增或更新一条 Bot 路由规则：chat-follower:rule-add --id <id> --bot <cli_xxx> [--name <名称>] [--include \"关键词1,关键词2\"] [--exclude \"排除1,排除2\"] [--exclude-chat \"oc_...\"] [--modes \"group,topic\"] [--include-external|--internal-only] [--enable|--disable]",
-    async handler(ctx, args) {
-      const { flags } = parseFlags(args);
+    async run(ctx, api) {
+      const { flags } = parseFlags(getArgs(ctx));
+      const hostApi = resolveApi(ctx, api);
       const id = String(flags.id || "").trim();
       if (!RULE_ID_RE.test(id)) {
         return "无效或缺失 --id（仅支持字母、数字、.、_、-，最多 64 字符）";
       }
-      const current = getConfig(ctx);
+      const current = getConfig(ctx, api);
       const existing = current.rules.find((r) => r.id === id);
       const botAppId = String(flags.bot || existing?.botAppId || "").trim();
       if (!APP_ID_RE.test(botAppId)) {
@@ -204,20 +234,21 @@ export default {
       if (errors.length) {
         return `规则校验失败：${errors.join("；")}`;
       }
-      ctx.api.config.replace(nextCfg);
+      hostApi.config.replace(nextCfg);
       return `已${existing ? "更新" : "新增"}规则 ${nextRule.id} -> ${nextRule.botAppId}（enabled=${nextRule.enabled}, include=${JSON.stringify(nextRule.includeNamePatterns)}，当前共 ${nextCfg.rules.length} 条规则）。`;
     },
   },
 
   "chat-follower:rule-remove": {
     description: "按规则 ID 删除一条路由规则：chat-follower:rule-remove <id>",
-    async handler(ctx, args) {
-      const { positional } = parseFlags(args);
+    async run(ctx, api) {
+      const { positional } = parseFlags(getArgs(ctx));
+      const hostApi = resolveApi(ctx, api);
       const id = String(positional[0] || "").trim();
       if (!id) {
         return "用法：chat-follower:rule-remove <rule_id>";
       }
-      const current = getConfig(ctx);
+      const current = getConfig(ctx, api);
       const remaining = current.rules.filter((r) => r.id !== id);
       if (remaining.length === current.rules.length) {
         return `未找到规则：${id}`;
@@ -226,16 +257,16 @@ export default {
       if (validateConfig(nextCfg).length) {
         nextCfg.enabled = false;
       }
-      ctx.api.config.replace(nextCfg);
+      hostApi.config.replace(nextCfg);
       return `已删除规则 ${id}（剩余 ${nextCfg.rules.length} 条规则，enabled=${nextCfg.enabled}）。`;
     },
   },
 
   "chat-follower:seed": {
     description: "立即扫描并记录现有全部群作为基线（不对历史群补拉）",
-    async handler(ctx) {
-      const cfg = getConfig(ctx);
-      const { follower } = createFollower(ctx, cfg);
+    async run(ctx, api) {
+      const cfg = getConfig(ctx, api);
+      const { follower } = createFollower(ctx, api, cfg);
       const summary = await follower.seedBaseline();
       return JSON.stringify(summary, null, 2);
     },
@@ -243,14 +274,14 @@ export default {
 
   "chat-follower:poll": {
     description: "立即执行一次轮询：chat-follower:poll [--dry-run]",
-    async handler(ctx, args) {
-      const { flags } = parseFlags(args);
-      const cfg = getConfig(ctx);
+    async run(ctx, api) {
+      const { flags } = parseFlags(getArgs(ctx));
+      const cfg = getConfig(ctx, api);
       const errors = validateConfig({ ...cfg, enabled: true });
       if (errors.length) {
         return `配置未就绪：${errors.join("；")}`;
       }
-      const { store, follower } = createFollower(ctx, cfg);
+      const { store, follower } = createFollower(ctx, api, cfg);
       const seeded = Boolean(await store.getMeta("baselineSeeded", false));
       if (!seeded) {
         await follower.seedBaseline();
@@ -260,38 +291,62 @@ export default {
     },
   },
 
+  "chat-follower:retry": {
+    description: "清除指定非基线群的历史跳过/失败状态以便下次轮询重试：chat-follower:retry <chat_id> [--bot cli_xxx]",
+    async run(ctx, api) {
+      const { positional, flags } = parseFlags(getArgs(ctx));
+      const chatId = String(positional[0] || "").trim();
+      if (!CHAT_ID_RE.test(chatId)) {
+        return "用法：chat-follower:retry <oc_...> [--bot cli_xxx]";
+      }
+      const botAppId = flags.bot ? String(flags.bot).trim() : "";
+      if (botAppId && !APP_ID_RE.test(botAppId)) {
+        return `无效的 --bot（需为 cli_...）：${botAppId}`;
+      }
+      const cfg = getConfig(ctx, api);
+      const { store } = createFollower(ctx, api, cfg);
+      const result = await store.clearChatBot(chatId, botAppId);
+      if (!result.cleared) {
+        return `无法重置 ${chatId}：${result.reason}`;
+      }
+      return `已重置 ${chatId}（bot=${result.botAppId}），下次轮询将重新评估。`;
+    },
+  },
+
   "chat-follower:exclude": {
     description: "将群 ID 加入全局排除名单：chat-follower:exclude <chat_id>",
-    async handler(ctx, args) {
-      const { positional } = parseFlags(args);
+    async run(ctx, api) {
+      const { positional } = parseFlags(getArgs(ctx));
+      const hostApi = resolveApi(ctx, api);
       const chatId = String(positional[0] || "").trim();
       if (!CHAT_ID_RE.test(chatId)) {
         return "用法：chat-follower:exclude <oc_...>";
       }
-      const cfg = getConfig(ctx);
+      const cfg = getConfig(ctx, api);
       const next = normalizeConfig({
         ...cfg,
         excludeChatIds: [...cfg.excludeChatIds, chatId],
       });
-      ctx.api.config.replace(next);
+      hostApi.config.replace(next);
       return `已排除 ${chatId}（当前共 ${next.excludeChatIds.length} 个全局排除群）。`;
     },
   },
 
   "chat-follower:unexclude": {
     description: "从全局排除名单移除群 ID：chat-follower:unexclude <chat_id>",
-    async handler(ctx, args) {
-      const { positional } = parseFlags(args);
+    async run(ctx, api) {
+      const { positional } = parseFlags(getArgs(ctx));
+      const hostApi = resolveApi(ctx, api);
       const chatId = String(positional[0] || "").trim();
       if (!CHAT_ID_RE.test(chatId)) {
         return "用法：chat-follower:unexclude <oc_...>";
       }
-      const cfg = getConfig(ctx);
+      const cfg = getConfig(ctx, api);
       const next = normalizeConfig({
         ...cfg,
         excludeChatIds: cfg.excludeChatIds.filter((id) => id !== chatId),
       });
-      ctx.api.config.replace(next);
+      hostApi.config.replace(next);
       return `已移除排除 ${chatId}（当前共 ${next.excludeChatIds.length} 个全局排除群）。`;
     },
   },

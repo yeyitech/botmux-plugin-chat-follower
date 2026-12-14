@@ -401,3 +401,171 @@ test("FollowerStore migrates v1 state.json cleanly and keeps historical chats im
   assert.equal(res.invitesDone, 1);
   assert.deepEqual(client.inviteCalls, [{ chatId: "oc_new_v2", botAppId: BOT_ID, dryRun: false }]);
 });
+
+test("transient 429 invite and 503 members failures retry with backoff and promote to terminal after budget", async (t) => {
+  const dir = makeTempDir(t);
+  const store = new FollowerStore(join(dir, "state.json"));
+  const client = new FakeLarkClient();
+  let now = 10_000;
+  const cfg = normalizeConfig({ enabled: true, botAppId: BOT_ID, maxInvitesPerPoll: 10 });
+  const follower = new ChatFollower({
+    store,
+    client,
+    config: cfg,
+    nowFn: () => now,
+    maxTransientRetries: 3,
+    retryBackoffSeconds: [60, 300, 900],
+  });
+  await follower.seedBaseline();
+
+  client.inviteResponses.set("oc_rate0001", { ok: false, errorCode: "429", errorMessage: "too many requests" });
+  client.membersErrors.set("oc_m5030001", new Error("503 service unavailable"));
+  client.recentPages = [[
+    { chat_id: "oc_rate0001", name: "Rate Limited", chat_mode: "group", external: false },
+    { chat_id: "oc_m5030001", name: "Members 503", chat_mode: "group", external: false },
+  ]];
+
+  // Poll 1: transient failures recorded as retryable, not permanent.
+  const r1 = await follower.pollOnce();
+  assert.equal(r1.invitesDone, 0);
+  assert.equal(r1.inviteAttempts, 1);
+  assert.equal((await store.getChatBot("oc_rate0001", BOT_ID)).status, "retryable_invite_failed");
+  assert.equal((await store.getChatBot("oc_m5030001", BOT_ID)).status, "retryable_members_error");
+
+  // Within 60s backoff -> skipped without extra calls.
+  now += 30;
+  const rBackoff = await follower.pollOnce();
+  assert.equal(rBackoff.actions.length, 0);
+  assert.equal(client.inviteCalls.length, 1);
+
+  // After backoff: oc_m5030001 recovers, oc_rate0001 fails a 2nd time.
+  now += 40;
+  client.membersErrors.delete("oc_m5030001");
+  const r2 = await follower.pollOnce();
+  assert.equal(r2.invitesDone, 1);
+  assert.equal((await store.getChatBot("oc_m5030001", BOT_ID)).status, "invited");
+  assert.equal((await store.getChatBot("oc_rate0001", BOT_ID)).status, "retryable_invite_failed");
+  assert.equal((await store.getChatBot("oc_rate0001", BOT_ID)).attempts, 2);
+
+  // After 2nd backoff (300s): 3rd failure exhausts budget -> terminal skipped_invite_failed.
+  now += 301;
+  const r3 = await follower.pollOnce();
+  assert.equal(r3.invitesDone, 0);
+  assert.equal((await store.getChatBot("oc_rate0001", BOT_ID)).status, "skipped_invite_failed");
+  assert.equal((await store.getChatBot("oc_rate0001", BOT_ID)).attempts, 3);
+
+  // Subsequent poll does NOT retry exhausted terminal skip.
+  now += 10_000;
+  const r4 = await follower.pollOnce();
+  assert.equal(r4.actions.length, 0);
+});
+
+test("failed invites count against maxInvitesPerPoll so sustained failures cannot bypass cap", async (t) => {
+  const dir = makeTempDir(t);
+  const store = new FollowerStore(join(dir, "state.json"));
+  const client = new FakeLarkClient();
+  const cfg = normalizeConfig({ enabled: true, botAppId: BOT_ID, maxInvitesPerPoll: 5 });
+  const follower = new ChatFollower({ store, client, config: cfg, nowFn: () => 20_000 });
+  await follower.seedBaseline();
+
+  const chats = [];
+  for (let i = 1; i <= 12; i += 1) {
+    const cid = `oc_fail${String(i).padStart(4, "0")}`;
+    chats.push({ chat_id: cid, name: `Group ${i}`, chat_mode: "group", external: false });
+    client.inviteResponses.set(cid, { ok: false, errorCode: "429", errorMessage: "rate limited" });
+  }
+  client.recentPages = [chats];
+
+  const res = await follower.pollOnce();
+  assert.equal(res.invitesDone, 0);
+  assert.equal(res.inviteAttempts, 5);
+  assert.equal(res.capReached, true);
+  assert.equal(client.inviteCalls.length, 5);
+});
+
+test("persistent pollCursor prevents fixed-window starvation across active chats", async (t) => {
+  const dir = makeTempDir(t);
+  const store = new FollowerStore(join(dir, "state.json"));
+  const client = new FakeLarkClient();
+
+  // Construct 120 chats where the first 105 are baseline and #106 is a brand-new group.
+  const all120 = [];
+  for (let i = 1; i <= 120; i += 1) {
+    all120.push({
+      chat_id: `oc_act${String(i).padStart(4, "0")}`,
+      name: `Active ${i}`,
+      chat_mode: "group",
+      external: false,
+    });
+  }
+  client.allChats = all120.filter((_, idx) => idx !== 105);
+  client.recentPages = [all120.slice(0, 50), all120.slice(50, 100), all120.slice(100, 120)];
+
+  const cfg = normalizeConfig({
+    enabled: true,
+    botAppId: BOT_ID,
+    pollPageSize: 50,
+    pollPages: 2,
+    maxInvitesPerPoll: 5,
+  });
+  const follower = new ChatFollower({ store, client, config: cfg, nowFn: () => 30_000 });
+  await follower.seedBaseline();
+
+  // Poll 1 scans pages 0..1 (chats 1..100) and saves cursor "2".
+  const p1 = await follower.pollOnce();
+  assert.equal(p1.scanned, 100);
+  assert.equal(p1.invitesDone, 0);
+  assert.equal(await store.getMeta("pollCursor"), "2");
+
+  // Poll 2 resumes from cursor "2" (chats 101..120), discovers & invites #106, and resets cursor.
+  const p2 = await follower.pollOnce();
+  assert.equal(p2.scanned, 20);
+  assert.equal(p2.invitesDone, 1);
+  assert.deepEqual(client.inviteCalls, [{ chatId: "oc_act0106", botAppId: BOT_ID, dryRun: false }]);
+  assert.equal(await store.getMeta("pollCursor"), "");
+});
+
+test("capReached mid-window preserves pollCursor so deferred chats are not skipped", async (t) => {
+  const dir = makeTempDir(t);
+  const store = new FollowerStore(join(dir, "state.json"));
+  const client = new FakeLarkClient();
+
+  const chats = [];
+  for (let i = 1; i <= 11; i += 1) {
+    chats.push({
+      chat_id: `oc_win${String(i).padStart(4, "0")}`,
+      name: `Win ${i}`,
+      chat_mode: "group",
+      external: false,
+    });
+  }
+  client.recentPages = [chats.slice(0, 10), chats.slice(10, 11)];
+
+  const cfg = normalizeConfig({
+    enabled: true,
+    botAppId: BOT_ID,
+    pollPageSize: 10,
+    pollPages: 1,
+    maxInvitesPerPoll: 5,
+  });
+  const follower = new ChatFollower({ store, client, config: cfg, nowFn: () => 40_000 });
+  await follower.seedBaseline();
+
+  // Poll 1 invites 1..5 and hits cap -> cursor stays at "".
+  const p1 = await follower.pollOnce();
+  assert.equal(p1.invitesDone, 5);
+  assert.equal(p1.capReached, true);
+  assert.equal(await store.getMeta("pollCursor"), "");
+
+  // Poll 2 invites 6..10 and finishes page 0 -> cursor advances to "1".
+  const p2 = await follower.pollOnce();
+  assert.equal(p2.invitesDone, 5);
+  assert.equal(p2.capReached, false);
+  assert.equal(await store.getMeta("pollCursor"), "1");
+
+  // Poll 3 resumes at page 1, invites #11, resets cursor.
+  const p3 = await follower.pollOnce();
+  assert.equal(p3.invitesDone, 1);
+  assert.equal(client.inviteCalls.length, 11);
+  assert.equal(await store.getMeta("pollCursor"), "");
+});

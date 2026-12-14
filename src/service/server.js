@@ -3,12 +3,20 @@
  *
  * Exposes loopback-only HTTP endpoints:
  *   GET  /health  -> liveness & high-level state (no secrets)
- *   GET  /status  -> detailed config summary + baseline + status counts
- *   POST /poll    -> trigger an immediate poll (optional Bearer token guard)
+ *   GET  /status  -> detailed config summary + baseline + status counts (fail-closed Bearer auth)
+ *   POST /poll    -> trigger an immediate poll (fail-closed Bearer auth)
+ *
+ * Security invariants:
+ * - Binds strictly to 127.0.0.1.
+ * - Rejects non-loopback `Host` headers (DNS-rebinding defense) and any browser `Origin`
+ *   header on privileged endpoints (CSRF defense).
+ * - Fails closed (`503 auth_token_unconfigured`) when `BOTMUX_PLUGIN_CARD_ACTION_TOKEN` is
+ *   unset, and compares Bearer tokens with `crypto.timingSafeEqual`.
  *
  * Reloads `config.json` on every cycle so Dashboard or CLI changes take effect
  * immediately without restarting the service.
  */
+import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +31,8 @@ const HOME = process.env.BOTMUX_PLUGIN_HOME || ".";
 const CONFIG_PATH = join(HOME, "config.json");
 const STATE_PATH = join(HOME, "state.json");
 
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
 function log(event, fields = {}) {
   process.stdout.write(
     JSON.stringify({ ts: new Date().toISOString(), plugin: "chat-follower", event, ...fields }) + "\n"
@@ -34,6 +44,24 @@ function sendJson(res, code, body) {
   res.end(JSON.stringify(body));
 }
 
+function tokensEqual(a, b) {
+  const bufA = Buffer.from(String(a || ""), "utf8");
+  const bufB = Buffer.from(String(b || ""), "utf8");
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function isAllowedLoopbackHost(hostHeader) {
+  if (!hostHeader) return true;
+  return LOOPBACK_HOST_RE.test(String(hostHeader).trim());
+}
+
+function parseBearerToken(authHeader) {
+  const raw = String(authHeader || "");
+  if (!raw.startsWith("Bearer ")) return "";
+  return raw.slice(7);
+}
+
 export function createFollowerServer({
   configPath = CONFIG_PATH,
   statePath = STATE_PATH,
@@ -41,6 +69,7 @@ export function createFollowerServer({
   clientFactory = (cfg) => new LarkCliAdapter({ larkCli: cfg.larkCli, profile: cfg.larkProfile }),
   autoLoop = true,
 } = {}) {
+  const expectedToken = String(token || "").trim();
   const store = new FollowerStore(statePath);
   const runtime = {
     state: "idle",
@@ -120,22 +149,43 @@ export function createFollowerServer({
   }
 
   const server = createServer(async (req, res) => {
-    if (req.method === "GET" && req.url === "/health") {
+    if (!isAllowedLoopbackHost(req.headers.host)) {
+      return sendJson(res, 403, { error: "forbidden_host" });
+    }
+
+    let url;
+    try {
+      url = new URL(req.url || "/", "http://127.0.0.1");
+    } catch {
+      return sendJson(res, 400, { error: "invalid_url" });
+    }
+
+    if (req.method === "GET" && url.pathname === "/health") {
       const cfg = await readConfigFile(configPath, { createIfMissing: true });
       return sendJson(res, 200, {
         ok: true,
         enabled: cfg.enabled,
         dryRun: cfg.dryRun,
         state: runtime.state,
+        authConfigured: Boolean(expectedToken),
         lastError: runtime.lastError || null,
       });
     }
 
-    if (token && req.headers.authorization !== `Bearer ${token}`) {
+    if (req.headers.origin) {
+      return sendJson(res, 403, { error: "forbidden_origin" });
+    }
+
+    if (!expectedToken) {
+      return sendJson(res, 503, { error: "auth_token_unconfigured" });
+    }
+
+    const presented = parseBearerToken(req.headers.authorization);
+    if (!tokensEqual(presented, expectedToken)) {
       return sendJson(res, 401, { error: "unauthorized" });
     }
 
-    if (req.method === "GET" && req.url === "/status") {
+    if (req.method === "GET" && url.pathname === "/status") {
       const cfg = await readConfigFile(configPath, { createIfMissing: true });
       const summary = await store.summary();
       const effectiveRules = resolveEffectiveRules(cfg);
@@ -175,8 +225,8 @@ export function createFollowerServer({
       });
     }
 
-    if (req.method === "POST" && req.url?.startsWith("/poll")) {
-      const dryRunOverride = req.url.includes("dryRun=1") ? true : null;
+    if (req.method === "POST" && url.pathname === "/poll") {
+      const dryRunOverride = url.searchParams.get("dryRun") === "1" ? true : null;
       const result = await runCycle({ manual: true, dryRunOverride });
       return sendJson(res, result.ok ? 200 : 400, result);
     }

@@ -1,4 +1,4 @@
-# Chat Follower — Botmux 社区插件（v0.2.0）
+# Chat Follower — Botmux 社区插件（v0.2.1）
 
 当你加入一个新的飞书 / Lark 群聊时，按**单 Bot 兜底**或**多 Bot 路由规则**自动把对应的助理 Bot 拉进该群（例如：研发/排障群自动拉入研发 Bot，产品/运营群自动拉入运营 Bot，命中多个规则的群按 Bot 去重分别拉入）。
 
@@ -26,8 +26,9 @@
 | 首次建基线 | 自动执行 | 首次启动前先扫描现有全部群聊并记为 `baseline`，**绝不对历史老群补拉**（新增规则也不会回溯历史群）。 |
 | 排除外部群 | `includeExternal: false` | 跨租户 / 外部群默认永久跳过，也可在单条规则里按需单独放行。 |
 | 全局安全黑名单 | `excludeChatIds` / `excludeNamePatterns` | 顶层排除群 ID 与排除群名关键词对**所有规则**生效，防止误拉敏感群（如 HR、客户群）。 |
-| 按 Bot 永久跳过记忆 | `state.json` v2 (`0600`) | 每个 `(chatId, botAppId)` 独立记录结果（自动兼容迁移 v1 状态），外部群、未命中过滤、无权限、需审批等均只记一次，不反复重试；同群多 Bot 复用一次成员列表查询。 |
-| 单次限流 | `maxInvitesPerPoll: 5` | 每轮轮询所有 Bot 合计最多邀请 5 次，防止异常场景瞬间批量拉群。 |
+| 按 Bot 失败分流与记忆 | `state.json` v2 (`0600`) | 每个 `(chatId, botAppId)` 独立记录结果（自动兼容迁移 v1 状态）：外部群、未命中过滤、无权限、需审批、无效 Bot 等终态永久跳过；429/5xx/超时等瞬时故障按指数退避最多重试 3 次后转终态，也可通过 `chat-follower:retry` 手动重置非基线群；同群多 Bot 复用一次成员列表查询。 |
+| 单次限流 | `maxInvitesPerPoll: 5` | 每轮轮询所有 Bot 合计最多发起 5 次 `inviteBot` 调用（含失败尝试），防止异常或限流场景批量请求。 |
+| 持久化游标分页 | 自动推进 | 跨轮保存 `pollCursor` 顺序推进扫描窗口，避免活跃群超过单轮窗口时尾部新群被永久饥饿；触及单轮上限时不越过未处理项。 |
 | Dry-Run 演练 | `dryRun: false` | 开启后仅预览每个新群将按哪条规则邀请哪个 Bot，不真正拉人也不写入 `invited` 状态。 |
 | 鉴权失效提醒 | 12 小时冷却 | 可选配置 `ownerOpenId`；当用户态 `lark-cli` token 过期时，通过 Bot 私信提醒一次。 |
 
@@ -35,7 +36,7 @@
 
 ## 前置条件
 
-1. Botmux `>= 3.59.0`，Node.js `>= 22`。
+1. Botmux `>= 3.59.38`（支持 GitHub Release 分发安装与固定端口服务回环令牌注入），Node.js `>= 22`。
 2. 本机已安装飞书官方 `lark-cli`，并已完成用户态登录且具备以下 **User Scope**：
    - `im:chat:read`（列出当前用户所在群）
    - `im:chat.members:read`（检查群内是否已有目标 Bot）
@@ -112,7 +113,10 @@ botmux chat-follower:configure --live --enable
 botmux chat-follower:exclude oc_1234567890abcdef
 botmux chat-follower:unexclude oc_1234567890abcdef
 
-# 6. 查看当前配置、活跃 Bot 与分 Bot 动作统计
+# 6. 重置单个非基线群的跳过/失败状态以便重试（绝不重置 baseline 历史群）
+botmux chat-follower:retry oc_1234567890abcdef --bot cli_a1b2c3d4e5f60001
+
+# 7. 查看当前配置、活跃 Bot 与分 Bot 动作统计
 botmux chat-follower:status
 ```
 
@@ -162,11 +166,11 @@ botmux chat-follower:status
 
 ## 本地 HTTP 观测端点
 
-Host Service 仅监听 `127.0.0.1:9362`（可通过环境变量 `PORT` 覆盖）：
+Host Service 仅监听 `127.0.0.1:9362`（可通过环境变量 `PORT` 覆盖），并对非回环 `Host` 与跨站 `Origin` 实施拦截：
 
-- `GET /health`：返回存活状态、`enabled`、`dryRun`、`state`、`lastError`（不含凭据）。
-- `GET /status`：返回脱敏配置摘要（含 `rulesCount`、`effectiveRulesCount`、`activeBots`、规则清单）、基线状态、总体计数与分 Bot 计数（`store.botCounts`）及最近动作记录（当注入 `BOTMUX_PLUGIN_CARD_ACTION_TOKEN` 时校验 Bearer token）。
-- `POST /poll`（可选 `?dryRun=1`）：手动立即触发一次轮询（校验 Bearer token）。
+- `GET /health`：返回存活状态、`enabled`、`dryRun`、`state`、`authConfigured`、`lastError`（不含凭据）。
+- `GET /status`：返回脱敏配置摘要（含 `rulesCount`、`effectiveRulesCount`、`activeBots`、规则清单）、基线状态、总体计数与分 Bot 计数（`store.botCounts`）及最近动作记录。强制要求 `BOTMUX_PLUGIN_CARD_ACTION_TOKEN` 并使用常量时间 Bearer 校验；未注入 token 时 fail-closed 返回 `503`。
+- `POST /poll`（可选 `?dryRun=1`）：手动立即触发一次轮询。同样强制 fail-closed Bearer 校验并拒绝携带 `Origin` 头的浏览器跨站请求。
 
 ---
 
@@ -176,7 +180,7 @@ Host Service 仅监听 `127.0.0.1:9362`（可通过环境变量 `PORT` 覆盖）
 npm test
 ```
 
-测试完全离线，不依赖真实飞书账号或网络，覆盖单 Bot 兼容、多 Bot 分群路由、同 Bot 多规则 OR 语义、共享群成员查询缓存、全局黑名单覆盖、v1 → v2 状态迁移、Dashboard Settings 校验、CLI 全部 9 个子命令以及回环 HTTP 服务。
+测试完全离线，不依赖真实飞书账号或网络，覆盖单 Bot 兼容、多 Bot 分群路由、同 Bot 多规则 OR 语义、共享群成员查询缓存、全局黑名单覆盖、瞬时故障退避重试与终态分流、失败邀请计入单轮上限、持久化游标分页防饥饿、v1 → v2 状态迁移、Dashboard Settings 校验、CLI 全部 10 个子命令（含按宿主真实 `run(ctx)` + `ctx.args` + `ctx.pluginDir` 契约装配）以及回环 HTTP 服务安全门控。
 
 ---
 

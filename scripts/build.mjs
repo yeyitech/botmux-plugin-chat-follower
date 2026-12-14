@@ -29,14 +29,20 @@ for (const docFile of ["README.md", "LICENSE"]) {
   }
 }
 
-// Generate CLI command index from src/cli/index.js handlers.
+// Generate CLI command index from src/cli/index.js exports and verify Botmux CLI contract.
 const { default: handlers } = await import(
   pathToFileURL(join(runtime, "cli/index.js")).href + `?build=${Date.now()}`
 );
-const cliCommands = Object.entries(handlers).map(([name, spec]) => ({
-  name,
-  description: spec.description,
-}));
+const cliCommands = Object.entries(handlers).map(([name, spec]) => {
+  const valid = typeof spec === "function" || (spec && typeof spec.run === "function");
+  if (!valid) {
+    throw new Error(`Invalid CLI command export "${name}": expected function or { run(ctx, api) }`);
+  }
+  return {
+    name,
+    description: typeof spec === "function" ? "" : spec.description,
+  };
+});
 await mkdir(join(runtime, "cli"), { recursive: true });
 await writeFile(
   join(runtime, "cli/commands.json"),

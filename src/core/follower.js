@@ -1,5 +1,5 @@
 /**
- * Core auto-follow engine for Botmux Chat Follower plugin (v0.2.0 multi-bot routing).
+ * Core auto-follow engine for Botmux Chat Follower plugin (v0.2.1).
  *
  * Guarantees:
  * 1. Baseline-first: first run seeds all pre-existing chats as `baseline` and never
@@ -9,16 +9,74 @@
  *    Multiple rules targeting the same `botAppId` use OR-semantics (any matching rule
  *    invites that bot once). Global `excludeChatIds` & `excludeNamePatterns` act as a
  *    universal safety denylist across all rules.
- * 3. Permanent per-bot skip memory: external, filtered, unsupported, pending-approval, or
- *    permission-denied outcomes are recorded per `(chatId, botAppId)` so they are never
- *    retried noisily.
- * 4. Bounded blast radius: caps total invites per poll (`maxInvitesPerPoll`), caches
- *    `listChatBots(chatId)` once per chat per poll, and supports non-destructive `dryRun`.
+ * 3. Permanent vs retryable failure handling: terminal outcomes (external, filtered,
+ *    unsupported, pending-approval, permission-denied, invalid bot) are recorded once per
+ *    `(chatId, botAppId)`. Transient failures (429 rate limits, 5xx, timeouts, network
+ *    hiccups, concurrent op 232019) enter bounded exponential backoff before promoting to
+ *    terminal skip, and operators can clear any non-baseline record via `chat-follower:retry`.
+ * 4. Bounded blast radius: `maxInvitesPerPoll` caps total `inviteBot` attempts per poll
+ *    (including failed attempts), caches `listChatBots(chatId)` once per chat per poll,
+ *    persists a pagination cursor across polls to avoid fixed-window starvation, and
+ *    supports non-destructive `dryRun`.
  * 5. Throttled auth alert: optionally DMs `ownerOpenId` at most once per cooldown window
  *    when user-scoped `lark-cli` auth expires.
  */
 import { APP_ID_RE, resolveEffectiveRules } from "./config.js";
 import { LarkAuthError } from "./lark-cli.js";
+
+const DEFAULT_MAX_TRANSIENT_RETRIES = 3;
+const DEFAULT_RETRY_BACKOFF_SECONDS = [60, 300, 900];
+
+const PERMANENT_ERROR_CODES = new Set([
+  "403",
+  "404",
+  "230002",
+  "232002",
+  "232003",
+  "232004",
+  "232011",
+  "232025",
+]);
+
+const PERMANENT_ERROR_RE =
+  /\b(forbidden|permission|no permission|not in chat|chat not found|dissolved|disbanded|invalid_id|not_existed|member limit|exceed(?:ed)? limit|external chat|bot not installed)\b/i;
+
+const TRANSIENT_ERROR_CODES = new Set([
+  "429",
+  "500",
+  "502",
+  "503",
+  "504",
+  "232019",
+  "99991400",
+]);
+
+const TRANSIENT_ERROR_RE =
+  /\b(429|500|502|503|504|99991400|232019|rate[- ]?limit|too many requests|temporar(?:y|ily)|unavailable|timeout|timed out|lark_cli_timeout|econnreset|econnrefused|etimedout|enotfound|eai_again|socket|network|internal error|server error|busy|concurrent)\b/i;
+
+export function isTransientInviteFailure(res) {
+  const code = String(res?.errorCode || "").trim();
+  const message = String(res?.errorMessage || "");
+  if (TRANSIENT_ERROR_CODES.has(code) || TRANSIENT_ERROR_RE.test(`${code} ${message}`)) {
+    return true;
+  }
+  if (PERMANENT_ERROR_CODES.has(code) || PERMANENT_ERROR_RE.test(message)) {
+    return false;
+  }
+  // Unknown non-permission failures are bounded-retryable up to maxTransientRetries.
+  return true;
+}
+
+export function isTransientMembersError(err) {
+  const text = `${err?.code || ""} ${err?.name || ""} ${err?.message || err || ""}`;
+  if (TRANSIENT_ERROR_RE.test(text)) {
+    return true;
+  }
+  if (PERMANENT_ERROR_RE.test(text)) {
+    return false;
+  }
+  return true;
+}
 
 function matchesAnyPattern(text, patterns) {
   if (!Array.isArray(patterns) || !patterns.length) return "";
@@ -85,12 +143,24 @@ export class ChatFollower {
     config,
     nowFn = () => Date.now() / 1000,
     logFn = () => {},
+    maxTransientRetries = DEFAULT_MAX_TRANSIENT_RETRIES,
+    retryBackoffSeconds = DEFAULT_RETRY_BACKOFF_SECONDS,
   }) {
     this.store = store;
     this.client = client;
     this.config = config;
     this.nowFn = nowFn;
     this.log = logFn;
+    this.maxTransientRetries = Math.max(1, Math.round(Number(maxTransientRetries) || DEFAULT_MAX_TRANSIENT_RETRIES));
+    this.retryBackoffSeconds =
+      Array.isArray(retryBackoffSeconds) && retryBackoffSeconds.length > 0
+        ? retryBackoffSeconds.map((v) => Math.max(0, Number(v) || 0))
+        : DEFAULT_RETRY_BACKOFF_SECONDS;
+  }
+
+  _backoffForAttempt(attemptNumber) {
+    const idx = Math.min(Math.max(0, attemptNumber - 1), this.retryBackoffSeconds.length - 1);
+    return this.retryBackoffSeconds[idx];
   }
 
   async seedBaseline() {
@@ -100,6 +170,7 @@ export class ChatFollower {
     await this.store.setMeta("baselineSeeded", true);
     await this.store.setMeta("baselineSeededAt", Math.floor(now));
     await this.store.setMeta("baselineCount", chats.length);
+    await this.store.setMeta("pollCursor", "");
     const summary = {
       totalChats: chats.length,
       newlyRecorded: inserted,
@@ -128,6 +199,105 @@ export class ChatFollower {
     return sent;
   }
 
+  async _fetchPollWindow(cfg, startCursor) {
+    const recentChats = [];
+    const seenInBatch = new Set();
+    const seenCursors = new Set();
+    let token = startCursor;
+    let reachedEnd = false;
+    let nextCursor = "";
+
+    for (let page = 0; page < cfg.pollPages; page += 1) {
+      if (token) {
+        if (seenCursors.has(token)) {
+          reachedEnd = true;
+          nextCursor = "";
+          break;
+        }
+        seenCursors.add(token);
+      }
+
+      let pageRes;
+      try {
+        pageRes = await this.client.listChatsPage({
+          sort: "active_time",
+          pageSize: cfg.pollPageSize,
+          pageToken: token,
+        });
+      } catch (err) {
+        if (err instanceof LarkAuthError) throw err;
+        // If a saved pagination cursor expired or became invalid on the first page,
+        // reset to the beginning of the list once before failing the cycle.
+        if (page === 0 && token) {
+          this.log("poll_cursor_reset", { reason: String(err?.message || err).slice(0, 140) });
+          token = "";
+          seenCursors.clear();
+          pageRes = await this.client.listChatsPage({
+            sort: "active_time",
+            pageSize: cfg.pollPageSize,
+            pageToken: "",
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      const { chats, hasMore, pageToken } = pageRes;
+      for (const chat of chats || []) {
+        const cid = String(chat?.chat_id || "").trim();
+        if (cid && !seenInBatch.has(cid)) {
+          seenInBatch.add(cid);
+          recentChats.push(chat);
+        }
+      }
+      if (!hasMore || !pageToken) {
+        reachedEnd = true;
+        nextCursor = "";
+        break;
+      }
+      token = pageToken;
+      nextCursor = pageToken;
+    }
+
+    return { recentChats, reachedEnd, nextCursor };
+  }
+
+  async _recordFailure({
+    chatId,
+    botAppId,
+    ruleId,
+    name,
+    chatMode,
+    external,
+    transient,
+    retryableStatus,
+    terminalStatus,
+    detail,
+    now,
+  }) {
+    const existing = await this.store.getChatBot(chatId, botAppId);
+    const prevAttempts = Number(existing?.attempts || 0);
+    const attempts = prevAttempts + 1;
+    const shouldRetry = transient && attempts < this.maxTransientRetries;
+    const status = shouldRetry ? retryableStatus : terminalStatus;
+    const nextRetryAt = shouldRetry ? now + this._backoffForAttempt(attempts) : 0;
+
+    await this.store.recordChatBot({
+      chatId,
+      botAppId,
+      ruleId,
+      name,
+      chatMode,
+      external,
+      status,
+      detail,
+      attempts,
+      nextRetryAt,
+      now,
+    });
+    return { status, attempts, nextRetryAt };
+  }
+
   async pollOnce({ dryRunOverride = null } = {}) {
     const cfg = this.config;
     const effectiveRules = resolveEffectiveRules(cfg).filter(
@@ -153,28 +323,11 @@ export class ChatFollower {
     const dryRun = dryRunOverride === null ? Boolean(cfg.dryRun) : Boolean(dryRunOverride);
     const globalExcludedIds = new Set(cfg.excludeChatIds || []);
     const globalExcludePatterns = Array.isArray(cfg.excludeNamePatterns) ? cfg.excludeNamePatterns : [];
-    const recentChats = [];
-    const seenInBatch = new Set();
-    let token = "";
-
-    for (let page = 0; page < cfg.pollPages; page += 1) {
-      const { chats, hasMore, pageToken } = await this.client.listChatsPage({
-        sort: "active_time",
-        pageSize: cfg.pollPageSize,
-        pageToken: token,
-      });
-      for (const chat of chats) {
-        const cid = String(chat?.chat_id || "").trim();
-        if (cid && !seenInBatch.has(cid)) {
-          seenInBatch.add(cid);
-          recentChats.push(chat);
-        }
-      }
-      if (!hasMore || !pageToken) break;
-      token = pageToken;
-    }
+    const startCursor = String((await this.store.getMeta("pollCursor", "")) || "");
+    const { recentChats, reachedEnd, nextCursor } = await this._fetchPollWindow(cfg, startCursor);
 
     let invitesDone = 0;
+    let inviteAttempts = 0;
     let capReached = false;
     const actions = [];
     const now = this.nowFn();
@@ -190,7 +343,7 @@ export class ChatFollower {
       const external = Boolean(chat?.external);
 
       for (const [botAppId, botRules] of rulesByBot.entries()) {
-        if (await this.store.hasChatBot(cid, botAppId)) continue;
+        if (await this.store.hasChatBot(cid, botAppId, { now })) continue;
 
         let matchedRule = null;
         let lastSkip = null;
@@ -229,9 +382,11 @@ export class ChatFollower {
           continue;
         }
 
-        if (invitesDone >= cfg.maxInvitesPerPoll) {
+        if (inviteAttempts >= cfg.maxInvitesPerPoll) {
           this.log("poll_invite_cap_reached", {
             cap: cfg.maxInvitesPerPoll,
+            inviteAttempts,
+            invitesDone,
             deferredChatId: cid,
             deferredBotAppId: botAppId,
           });
@@ -243,14 +398,16 @@ export class ChatFollower {
         if (chatBotsCache.has(cid)) {
           const cached = chatBotsCache.get(cid);
           if (cached.error) {
-            await this.store.recordChatBot({
+            const recorded = await this._recordFailure({
               chatId: cid,
               botAppId,
               ruleId: matchedRule.id,
               name,
               chatMode: mode,
               external,
-              status: "skipped_members_error",
+              transient: cached.transient,
+              retryableStatus: "retryable_members_error",
+              terminalStatus: "skipped_members_error",
               detail: cached.error,
               now,
             });
@@ -259,7 +416,8 @@ export class ChatFollower {
               name,
               botAppId,
               ruleId: matchedRule.id,
-              action: "skipped_members_error",
+              action: recorded.status,
+              attempts: recorded.attempts,
               detail: cached.error,
             });
             continue;
@@ -272,15 +430,18 @@ export class ChatFollower {
           } catch (err) {
             if (err instanceof LarkAuthError) throw err;
             const detail = `${err?.name || "Error"}:${String(err?.message || err).slice(0, 180)}`;
-            chatBotsCache.set(cid, { error: detail });
-            await this.store.recordChatBot({
+            const transient = isTransientMembersError(err);
+            chatBotsCache.set(cid, { error: detail, transient });
+            const recorded = await this._recordFailure({
               chatId: cid,
               botAppId,
               ruleId: matchedRule.id,
               name,
               chatMode: mode,
               external,
-              status: "skipped_members_error",
+              transient,
+              retryableStatus: "retryable_members_error",
+              terminalStatus: "skipped_members_error",
               detail,
               now,
             });
@@ -289,7 +450,8 @@ export class ChatFollower {
               name,
               botAppId,
               ruleId: matchedRule.id,
-              action: "skipped_members_error",
+              action: recorded.status,
+              attempts: recorded.attempts,
               detail,
             });
             continue;
@@ -318,6 +480,9 @@ export class ChatFollower {
           continue;
         }
 
+        // Every actual inviteBot call consumes one unit of the per-poll cap so
+        // sustained failures (e.g. 429 rate limits) cannot bypass throttling.
+        inviteAttempts += 1;
         const res = await this.client.inviteBot(cid, botAppId, { dryRun });
         if (dryRun) {
           actions.push({
@@ -402,14 +567,17 @@ export class ChatFollower {
           }
         } else {
           const detail = `${res?.errorCode || ""}:${res?.errorMessage || "invite_failed"}`.slice(0, 240);
-          await this.store.recordChatBot({
+          const transient = isTransientInviteFailure(res);
+          const recorded = await this._recordFailure({
             chatId: cid,
             botAppId,
             ruleId: matchedRule.id,
             name,
             chatMode: mode,
             external,
-            status: "skipped_invite_failed",
+            transient,
+            retryableStatus: "retryable_invite_failed",
+            terminalStatus: "skipped_invite_failed",
             detail,
             now,
           });
@@ -418,18 +586,22 @@ export class ChatFollower {
             name,
             botAppId,
             ruleId: matchedRule.id,
-            action: "skipped_invite_failed",
+            action: recorded.status,
+            attempts: recorded.attempts,
             detail,
           });
         }
       }
     }
 
+    if (!dryRun && !capReached) {
+      await this.store.setMeta("pollCursor", reachedEnd ? "" : nextCursor);
+    }
     await this.store.setMeta("lastPollAt", Math.floor(now));
     if (actions.length) {
       await this.store.appendActions(actions, { now });
-      this.log("poll_actions", { scanned: recentChats.length, invitesDone, actions });
+      this.log("poll_actions", { scanned: recentChats.length, invitesDone, inviteAttempts, capReached, actions });
     }
-    return { scanned: recentChats.length, invitesDone, actions };
+    return { scanned: recentChats.length, invitesDone, inviteAttempts, capReached, actions };
   }
 }

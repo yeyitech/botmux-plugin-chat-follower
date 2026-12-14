@@ -36,6 +36,7 @@ test("build output contains Botmux installable package layout and CLI manifest",
     "chat-follower:rule-remove",
     "chat-follower:seed",
     "chat-follower:poll",
+    "chat-follower:retry",
     "chat-follower:exclude",
     "chat-follower:unexclude",
   ]);
@@ -136,4 +137,53 @@ test("HTTP host service serves /health, /status, /poll with Bearer guard and liv
   assert.equal(s2.store.counts.baseline, 1);
   assert.equal(s2.store.counts.invited, 1);
   assert.equal(s2.store.botCounts["cli_a1b2c3d4e5f60001"].invited, 1);
+
+  // Cross-origin requests are rejected even with valid Bearer token (CSRF defense).
+  const crossOrigin = await fetch(`${base}/poll`, {
+    method: "POST",
+    headers: { ...authHeaders, origin: "https://evil.example" },
+  });
+  assert.equal(crossOrigin.status, 403);
+});
+
+test("HTTP host service fails closed on /status and /poll when token is unconfigured", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "chat-follower-notoken-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  let polled = false;
+  const { server, stopLoop } = createFollowerServer({
+    configPath: join(dir, "config.json"),
+    statePath: join(dir, "state.json"),
+    token: "",
+    clientFactory: () => ({
+      async listAllChats() {
+        polled = true;
+        return [];
+      },
+      async listChatsPage() {
+        polled = true;
+        return { chats: [], hasMore: false, pageToken: "" };
+      },
+    }),
+    autoLoop: false,
+  });
+
+  await new Promise((res) => server.listen(0, "127.0.0.1", res));
+  t.after(() => {
+    stopLoop();
+    return new Promise((res) => server.close(res));
+  });
+
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  const health = await fetch(`${base}/health`).then((r) => r.json());
+  assert.equal(health.ok, true);
+  assert.equal(health.authConfigured, false);
+
+  const st = await fetch(`${base}/status`);
+  assert.equal(st.status, 503);
+  const poll = await fetch(`${base}/poll`, { method: "POST" });
+  assert.equal(poll.status, 503);
+  assert.equal(polled, false);
 });
